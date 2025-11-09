@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple Photo Frame App</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for the frame effect */
+        .frame-container {
+            position: relative;
+            aspect-ratio: 1 / 1; /* Fixed to 1:1 */
+            max-width: 450px;
+            width: 100%;
+            cursor: grab; /* Indicates the content is draggable */
+        }
+        .frame-container:active {
+            cursor: grabbing;
+        }
+
+        .photo-image {
+            /* The image that goes 'inside' the frame. 
+               We override object-fit: cover via JS to allow manual movement. */
+            position: absolute;
+            left: 0;
+            top: 0;
+            /* Initial size to ensure it covers the area before drag */
+            width: 100%; 
+            height: 100%;
+            object-fit: cover; 
+            border-radius: 0.75rem; 
+            /* Transition for smoother ratio changes */
+            transition: transform 0.1s ease-out; 
+        }
+        .frame-overlay {
+            /* The decorative frame layer */
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: fill; 
+            z-index: 10;
+            pointer-events: none; 
+            opacity: 0.95;
+        }
+    </style>
+</head>
+<body class="bg-neutral-100 flex flex-col items-center p-4 min-h-screen font-sans">
+
+    <div class="max-w-xl w-full bg-white shadow-2xl rounded-xl p-6 md:p-8 space-y-8">
+        <h1 class="text-3xl font-extrabold text-orange-600 text-center">Photo Composer</h1>
+        <p class="text-gray-600 text-center">Upload your image and a separate decorative border/frame to create a layered composition. The composition is fixed to a 1:1 square ratio.</p>
+
+        <!-- --- Image Upload Inputs --- -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <!-- Original Picture Upload (Orange Primary Accent) -->
+            <div class="p-4 border-2 border-dashed border-orange-400 rounded-lg bg-orange-50">
+                <label for="photoUpload" class="block text-sm font-medium text-gray-800 mb-2">1. Upload Original Picture</label>
+                <input type="file" id="photoUpload" accept="image/*" class="w-full text-sm text-gray-700 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-orange-600 file:text-white hover:file:bg-orange-500 cursor-pointer">
+            </div>
+
+            <!-- Frame Image Upload (Amber Secondary Accent) -->
+            <div class="p-4 border-2 border-dashed border-amber-400 rounded-lg bg-amber-50">
+                <label for="frameUpload" class="block text-sm font-medium text-gray-800 mb-2">2. Upload Frame/Border Image</label>
+                <input type="file" id="frameUpload" accept="image/*" class="w-full text-sm text-gray-700 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-amber-500 file:text-white hover:file:bg-amber-600 cursor-pointer">
+            </div>
+        </div>
+
+        <!-- --- Display Area --- -->
+        <div class="flex flex-col items-center">
+            <h2 class="text-xl font-semibold text-gray-800 mb-4">Final Composition Preview (Drag to Reposition)</h2>
+
+            <!-- The main container for the frame effect -->
+            <div id="frameContainer" class="frame-container shadow-2xl transition-all duration-300 border-4 border-gray-300 rounded-xl overflow-hidden">
+                <!-- Inner Image (Photo) -->
+                <img id="photoDisplay" class="photo-image opacity-50 bg-gray-200" src="https://placehold.co/450x450/e5e7eb/374151?text=Original%20Picture%20Here" alt="Original Photo">
+
+                <!-- Overlay Image (Frame) -->
+                <img id="frameOverlay" class="frame-overlay opacity-0" src="" alt="Decorative Frame">
+            </div>
+
+            <p id="messageBox" class="mt-4 text-sm text-red-600 hidden"></p>
+            
+            <!-- Save Button (Relocated) -->
+            <button id="saveButton" class="w-full sm:w-auto mt-6 px-6 py-2 bg-orange-600 text-white font-semibold rounded-full shadow-lg hover:bg-orange-500 transition duration-150 disabled:bg-gray-400 disabled:cursor-not-allowed">
+                Save Composition (.png)
+            </button>
+        </div>
+        
+        <!-- Hidden Canvas for merging images (used by the Save function) -->
+        <canvas id="compositionCanvas" style="display: none;"></canvas>
+    </div>
+
+    <script>
+        // Global references to DOM elements
+        const photoUpload = document.getElementById('photoUpload');
+        const frameUpload = document.getElementById('frameUpload');
+        const photoDisplay = document.getElementById('photoDisplay');
+        const frameOverlay = document.getElementById('frameOverlay');
+        const frameContainer = document.getElementById('frameContainer');
+        const messageBox = document.getElementById('messageBox');
+        const saveButton = document.getElementById('saveButton');
+        const compositionCanvas = document.getElementById('compositionCanvas');
+
+        // Drag state variables
+        let isDragging = false;
+        let startX, startY; // Mouse position on mousedown
+        let currentX = 0; // Current transform X offset (relative to top-left of image's natural center)
+        let currentY = 0; // Current transform Y offset
+        let photoNaturalWidth = 0;
+        let photoNaturalHeight = 0;
+
+        /**
+         * Displays a temporary message to the user.
+         */
+        function showMsg(msg, color) {
+            messageBox.textContent = msg;
+            // Use 600 for dark text on light background
+            messageBox.className = `mt-4 text-sm block text-${color}-600 font-medium`; 
+            setTimeout(() => {
+                messageBox.classList.add('hidden');
+            }, 5000);
+        }
+
+        /**
+         * Sets the aspect ratio of the frame container and updates the photo size/position.
+         * NOTE: Aspect ratio is hardcoded to 1/1 in CSS. This function is simplified 
+         * to only update the photo position.
+         */
+        function setAspectRatio() {
+            // Re-calculate the photo position based on the container's fixed 1:1 size
+            updatePhotoPosition(currentX, currentY); 
+        }
+
+        /**
+         * Converts a File object into a Data URL and applies it to an <img> element.
+         */
+        function handleFileDisplay(file, imgElement, type) {
+            if (file) {
+                try {
+                    const reader = new FileReader();
+                    reader.onload = function(e) {
+                        imgElement.src = e.target.result;
+                        if (type === 'photo') {
+                            // Updated placeholder color
+                            imgElement.classList.remove('opacity-50', 'bg-gray-200');
+                            
+                            // Get natural dimensions for drag calculation
+                            const img = new Image();
+                            img.onload = () => {
+                                photoNaturalWidth = img.naturalWidth;
+                                photoNaturalHeight = img.naturalHeight;
+                                currentX = 0; 
+                                currentY = 0;
+                                updatePhotoPosition(0, 0); // Recalculate size and center
+                            };
+                            img.src = e.target.result;
+                        } else if (type === 'frame') {
+                            imgElement.classList.remove('opacity-0');
+                        }
+                    };
+                    reader.readAsDataURL(file);
+                } catch (error) {
+                    showMsg('Error reading file: ' + error.message, 'red');
+                }
+            }
+        }
+
+        /**
+         * Calculates the required size of the photo to cover the container 
+         * and applies the transform (drag offset) while clamping movement.
+         * This function manually implements the 'object-fit: cover' logic.
+         */
+        function updatePhotoPosition(newX, newY) {
+            if (photoNaturalWidth === 0 || photoNaturalHeight === 0) return;
+
+            const containerRect = frameContainer.getBoundingClientRect();
+            
+            // 1. Calculate required photo dimensions to cover the container (manual 'cover')
+            const containerRatio = containerRect.width / containerRect.height;
+            const photoRatio = photoNaturalWidth / photoNaturalHeight;
+            
+            let targetWidth, targetHeight;
+            
+            if (photoRatio > containerRatio) {
+                // Photo is wider than container, scale by container height
+                targetHeight = containerRect.height;
+                targetWidth = targetHeight * photoRatio;
+            } else {
+                // Photo is taller than container, scale by container width
+                targetWidth = containerRect.width;
+                targetHeight = targetWidth / photoRatio;
+            }
+            
+            // 2. Set the calculated dimensions and absolute positioning
+            photoDisplay.style.width = `${targetWidth}px`;
+            photoDisplay.style.height = `${targetHeight}px`;
+            photoDisplay.style.position = 'absolute';
+            photoDisplay.style.objectFit = 'initial'; // Disable default object-fit
+
+            // The actual movement space is -(targetSize - containerSize) to 0.
+            currentX = Math.min(0, Math.max(-(targetWidth - containerRect.width), newX));
+            currentY = Math.min(0, Math.max(-(targetHeight - containerRect.height), newY));
+            
+            // 3. Apply translation
+            photoDisplay.style.transform = `translate(${currentX}px, ${currentY}px)`;
+        }
+
+
+        /**
+         * Merges the photo and the frame onto a canvas and triggers a download.
+         */
+        function saveComposition() {
+            // Check if both images are loaded and not placeholders
+            if (photoNaturalWidth === 0 || frameOverlay.classList.contains('opacity-0')) {
+                showMsg('Please upload both the original picture and the frame image before saving.', 'red');
+                return;
+            }
+            
+            showMsg('Processing image...', 'orange');
+            saveButton.disabled = true;
+
+            const containerRect = frameContainer.getBoundingClientRect();
+            
+            // 1. Set canvas dimensions to the current visible size
+            const destW = Math.round(containerRect.width);
+            const destH = Math.round(containerRect.height);
+            compositionCanvas.width = destW;
+            compositionCanvas.height = destH;
+            
+            const ctx = compositionCanvas.getContext('2d');
+            
+            // --- 2. Calculate drawing parameters for the Original Photo ---
+            const photoRect = photoDisplay.getBoundingClientRect();
+
+            // Scale factor: how much the displayed photo size relates to its natural size
+            const scaleX = photoRect.width / photoNaturalWidth;
+            const scaleY = photoRect.height / photoNaturalHeight;
+            
+            // Source position (where on the natural image to start drawing):
+            // The viewport starts drawing at -currentX / scaleX and -currentY / scaleY
+            const sourceX = -currentX / scaleX;
+            const sourceY = -currentY / scaleY;
+            
+            // Source dimensions (what part of the natural image to draw):
+            const sourceW = destW / scaleX;
+            const sourceH = destH / scaleY;
+            
+            // Draw the Original Photo (base layer)
+            ctx.drawImage(
+                photoDisplay, 
+                sourceX, sourceY, sourceW, sourceH, // Source rectangle (on the original file)
+                0, 0, destW, destH // Destination rectangle (on the canvas)
+            );
+
+            // --- 3. Draw the Frame Overlay (top layer) ---
+            ctx.drawImage(frameOverlay, 0, 0, destW, destH);
+            
+            // 4. Trigger Download
+            try {
+                const dataURL = compositionCanvas.toDataURL('image/png'); 
+                const a = document.createElement('a');
+                a.href = dataURL;
+                a.download = 'framed-photo-composition.png';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                
+                showMsg('Composition saved successfully!', 'green');
+            } catch (e) {
+                showMsg('Error saving image. Check console for details.', 'red');
+                console.error("Save error:", e);
+            } finally {
+                saveButton.disabled = false;
+            }
+        }
+
+        // --- Drag Event Handlers (Mouse & Touch) ---
+        
+        function handleStart(clientX, clientY) {
+            if (photoNaturalWidth === 0) return; // Only drag if a photo is loaded
+            isDragging = true;
+            startX = clientX - currentX;
+            startY = clientY - currentY;
+            frameContainer.classList.add('grabbing');
+        }
+
+        function handleMove(clientX, clientY) {
+            if (!isDragging) return;
+            // Calculate the new X/Y position based on mouse movement
+            const newX = clientX - startX;
+            const newY = clientY - startY;
+            
+            updatePhotoPosition(newX, newY); // Clamps and applies transform
+        }
+
+        function handleEnd() {
+            if (!isDragging) return;
+            isDragging = false;
+            frameContainer.classList.remove('grabbing');
+        }
+
+        // Mouse listeners
+        frameContainer.addEventListener('mousedown', (e) => handleStart(e.clientX, e.clientY));
+        document.addEventListener('mousemove', (e) => handleMove(e.clientX, e.clientY));
+        document.addEventListener('mouseup', handleEnd);
+
+        // Touch listeners
+        frameContainer.addEventListener('touchstart', (e) => {
+            if (e.touches.length === 1) {
+                e.preventDefault(); // Prevent scrolling
+                handleStart(e.touches[0].clientX, e.touches[0].clientY);
+            }
+        });
+        document.addEventListener('touchmove', (e) => {
+            if (e.touches.length === 1) {
+                handleMove(e.touches[0].clientX, e.touches[0].clientY);
+            }
+        });
+        document.addEventListener('touchend', handleEnd);
+        
+        // --- Other Event Listeners ---
+
+        saveButton.addEventListener('click', saveComposition);
+
+        photoUpload.addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (file) {
+                handleFileDisplay(file, photoDisplay, 'photo');
+                // The setAspectRatio call is now just for repositioning the newly loaded image
+                setAspectRatio(); 
+            }
+        });
+
+        frameUpload.addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (file) {
+                handleFileDisplay(file, frameOverlay, 'frame');
+            }
+        });
+
+        // Initial setup
+        document.addEventListener('DOMContentLoaded', () => {
+             setAspectRatio(); // Initialize position based on 1:1 fixed ratio
+        });
+
+    </script>
+</body>
+</html>
